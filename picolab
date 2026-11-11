@@ -53,6 +53,9 @@ if [ "$(command -v picolab 2>/dev/null | xargs -r readlink -f)" = "$HERE/picolab
 else
     ME="$HERE/picolab"; ME="${ME/#$PWD\//./}"
 fi
+# picolab's cache: downloaded tools, build scratch, and the serials of probes it has
+# seen (so a probe in BOOTSEL is still recognised as a probe, never as a target).
+PL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/picolab"
 # 2000 kHz, not the 5000 the Pi docs suggest: measured on the course probe (CMSIS-DAP
 # firmware 2.0.0, "Debug Probe + LogicAnalyzer"), 3 flash/read runs per step —
 #   5000 kHz: 3/3 failed | 4000: 3/3 failed | 3000, 2000, 1500, 1000: 0/3 failed
@@ -127,7 +130,11 @@ ocd_color() {   # ocd_color [nohint|server]
     local mm="   ^^ probe USB link desynced at $ADAPTER_SPEED kHz — the lines after this are symptoms, not causes. Just retry; if it keeps happening: ${q}try ADAPTER_SPEED=1000, replug the probe, use another USB port (no hub)"
     local gone="   ^^ the probe DISAPPEARED from USB (unplugged, loose cable, or it reset). OpenOCD cannot reconnect to a device that went away — everything after this is fallout."
     local none="   ^^ no probe found on USB — is it plugged in (USB-C cable to the PC)?"
-    awk -v E="$C_ERR" -v W="$C_WARN" -v O="$C_OK" -v X="$C_OFF" -v mode="${1:-}" \
+    # Ubuntu/Pop!_OS use mawk, which otherwise buffers piped input even though
+    # each output record is flushed below. Show startup messages immediately.
+    local live_awk=()
+    if awk -W version 2>&1 | grep -q '^mawk '; then live_awk=(-W interactive); fi
+    awk "${live_awk[@]}" -v E="$C_ERR" -v W="$C_WARN" -v O="$C_OK" -v X="$C_OFF" -v mode="${1:-}" \
         -v mm="$mm" -v gone="$gone" -v none="$none" '
     {
         if ($0 ~ /^Error/)      print E $0 X
@@ -142,16 +149,12 @@ ocd_color() {   # ocd_color [nohint|server]
 }
 
 # Is the probe on USB right now? (Raspberry Pi VID 2e8a: 000c Debug Probe, 0009 PicoGremlin firmware)
+# A probe in BOOTSEL is not usable for SWD, so it does not count here.
 probe_present() {
-    local d
-    for d in /sys/bus/usb/devices/*; do
-        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
-        case "$(cat "$d/idProduct" 2>/dev/null)" in
-            000c) return 0 ;;   # Debug Probe UART bridge
-            0009) # PID 0009 is also a plain Pico's console — only a probe if CMSIS-DAP
-                  grep -qiE 'cmsis|debug.probe' "$d/product" 2>/dev/null && return 0 ;;
-        esac
-    done
+    local line
+    while IFS= read -r line; do
+        case "$line" in probe$'\t'*) return 0 ;; esac
+    done < <(rp_usb_devices)
     return 1
 }
 
@@ -205,6 +208,367 @@ find_acm_by_pid() {
 }
 OCD_IFACE="interface/cmsis-dap.cfg"
 OCD_TARGET="target/rp2350.cfg"
+
+# ── choosing which board / probe to use ────────────────────────────────────────
+# A bench can have several Picos and several probes on USB. They are ALL Raspberry Pi
+# 2e8a devices, and the probe is an RP2350 too — so "the RP2350 on USB" is never a safe
+# guess (that is how a probe's own flash gets overwritten). Every device is identified
+# by its USB serial (the chip ID, unchanged in BOOTSEL), and a target is never a probe.
+#
+#   PICOLAB_USB_ROOT      sysfs USB root (tests point this at a fake tree)
+#   PICOLAB_PROBE         selected probe      (serial, part of it, or [n])
+#   PICOLAB_BOARD         selected target     (same forms)
+#   PICOLAB_PROBES_FILE   serials of probes seen before — never treated as targets
+RP_USB_ROOT="${PICOLAB_USB_ROOT:-/sys/bus/usb/devices}"
+PROBE_SEL="${PICOLAB_PROBE:-}"
+BOARD_SEL="${PICOLAB_BOARD:-}"
+PROBE_SERIAL="" PROBE_TTY="" PROBE_MODEL="" RP_PROBE=""
+TARGET_SERIAL="" TARGET_TTY="" TARGET_MODEL="" RP_TARGET=""
+OCD_SEL=() OCD_SEL_SHOW=""   # filled by set_ocd_selection
+
+rp_probes_file() { printf '%s' "${PICOLAB_PROBES_FILE:-$PL_CACHE/probes}"; }
+
+# The /dev/ttyACM* belonging to this USB device (its CDC interface), if it has one.
+# The PicoGremlin exposes two: interface 1.1 is the UART bridge (what `monitor`
+# wants) and 1.3 is the logic analyzer. Prefer 1.1 explicitly — never open the LA
+# port as a console just because it enumerated first.
+rp_dev_tty() {
+    local d="$1" t
+    for t in "$d"/*:1.1/tty/ttyACM* "$d"/*/tty/ttyACM*; do
+        if [ -e "$t" ]; then printf '/dev/%s\n' "$(basename "$t")"; return 0; fi
+    done
+    return 1
+}
+
+# Is this serial a probe we have seen before, or the one the user named as the probe?
+probe_serial_known() {
+    local ser="${1:-}" f l_ser l_sel
+    [ -n "$ser" ] || return 1
+    l_ser="$(printf '%s' "$ser" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "${PROBE_SEL:-}" ]; then
+        l_sel="$(printf '%s' "$PROBE_SEL" | tr '[:upper:]' '[:lower:]')"
+        [ "$l_sel" = "$l_ser" ] && return 0
+        if [ "${#l_sel}" -ge 4 ]; then case "$l_ser" in *"$l_sel"*) return 0 ;; esac; fi
+    fi
+    f="$(rp_probes_file)"
+    [ -f "$f" ] && grep -qixF -- "$ser" "$f" 2>/dev/null
+}
+
+remember_probe_serial() {
+    local ser="${1:-}" f
+    [ -n "$ser" ] || return 0
+    f="$(rp_probes_file)"
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    : >> "$f" 2>/dev/null || return 0
+    grep -qixF -- "$ser" "$f" 2>/dev/null || printf '%s\n' "$ser" >> "$f"
+    if [ "$(wc -l < "$f" 2>/dev/null || echo 0)" -gt 50 ]; then
+        tail -n 50 "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"
+    fi
+}
+
+remember_running_probes() {
+    local line ser
+    while IFS= read -r line; do
+        case "$line" in
+            probe$'\t'*) IFS=$'\t' read -r _ ser _ <<<"$line"; remember_probe_serial "$ser" ;;
+        esac
+    done < <(rp_usb_devices)
+}
+
+# Every Raspberry Pi (2e8a) USB device, one tab-separated line each:
+#   kind  serial  bus  devnum  pid  product  tty  sysfs-name
+# kind: probe (running CMSIS-DAP) | probe-bootsel | bootsel | target
+rp_usb_devices() {
+    local d pid ser model kind tty name
+    for d in "$RP_USB_ROOT"/*; do
+        [ -r "$d/idVendor" ] || continue
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
+        pid="$(cat "$d/idProduct" 2>/dev/null || true)"
+        case "$pid" in 0003|0004|0005|0009|000a|000c|000f) ;; *) continue ;; esac
+        ser="$(cat "$d/serial" 2>/dev/null || true)"
+        model="$(cat "$d/product" 2>/dev/null || true)"
+        case "$pid" in
+            000c) kind=probe ;;
+            0009) if printf '%s' "$model" | grep -qiE 'cmsis|debug[._ -]?probe|logicanalyzer'
+                  then kind=probe; else kind=target; fi ;;
+            0003|000f) kind=bootsel ;;
+            *) kind=target ;;
+        esac
+        # A remembered probe in BOOTSEL is still the probe, not a target. This is the
+        # one case where product names are identical to a target board's.
+        if [ "$kind" = bootsel ] && probe_serial_known "$ser"; then kind=probe-bootsel; fi
+        tty="$(rp_dev_tty "$d" || true)"
+        name="$(basename "$d")"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$kind" "$ser" \
+            "$(cat "$d/busnum" 2>/dev/null || true)" "$(cat "$d/devnum" 2>/dev/null || true)" \
+            "$pid" "$model" "$tty" "$name"
+    done | sort -t $'\t' -k1,1 -k3,3n -k4,4n
+}
+
+pid_family() {
+    case "${1:-}" in
+        0003|0004|000a) echo rp2040 ;;
+        000f|0005|0009|000c) echo rp2350 ;;
+        *) echo "" ;;
+    esac
+}
+
+probe_count() { rp_usb_devices | awk -F'\t' '$1=="probe"{n++} END{print n+0}'; }
+target_count() { rp_usb_devices | awk -F'\t' '$1=="target"||$1=="bootsel"{n++} END{print n+0}'; }
+
+# Match a user's device id against one device line. <id> may be the serial, part of
+# it (4+ characters, and unique), or the [n] index printed by `picolab devices`.
+match_id() {
+    local id="${1:-}" line="${2:-}" idx="${3:-}" kind="" ser="" l_id l_ser
+    [ -n "$id" ] || return 1
+    IFS=$'\t' read -r kind ser _ <<<"$line"
+    l_id="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')"
+    l_ser="$(printf '%s' "$ser" | tr '[:upper:]' '[:lower:]')"
+    if [ -n "$idx" ] && [ "$l_id" = "$idx" ]; then return 0; fi
+    [ -n "$l_ser" ] || return 1
+    [ "$l_id" = "$l_ser" ] && return 0
+    if [ "${#l_id}" -ge 4 ]; then case "$l_ser" in *"$l_id"*) return 0 ;; esac; fi
+    return 1
+}
+
+fmt_device() {
+    local kind="" ser="" bus="" dev="" pid="" model="" tty="" name="" state=""
+    IFS=$'\t' read -r kind ser bus dev pid model tty name <<<"${1:-}"
+    case "$kind" in
+        probe)         state="probe" ;;
+        probe-bootsel) state="probe, IN BOOTSEL — finish its firmware update first" ;;
+        bootsel)       state="BOOTSEL" ;;
+        *)             state="running" ;;
+    esac
+    printf '%s  %s  usb %s  %s%s' "${ser:-<no serial>}" "${model:-RP-series}" \
+        "${name:-$bus:$dev}" "$state" "${tty:+  $tty}"
+}
+
+# Ask which device to use (terminal), or explain the flag (no terminal).
+choose_device() {
+    local what="$1" line i=0 a
+    shift
+    local -a items=("$@")
+    echo "${C_WARN}>> several ${what}s are connected — choose one:${C_OFF}" >&2
+    for line in "${items[@]}"; do
+        i=$((i + 1)); printf '   [%d] %s\n' "$i" "$(fmt_device "$line")" >&2
+    done
+    if [ -t 0 ]; then
+        read -r -p "   number (Ctrl-C to stop): " a
+        case "$a" in ''|*[!0-9]*) echo "!! not a number — nothing was done." >&2; return 1 ;; esac
+        if [ "$a" -ge 1 ] && [ "$a" -le "${#items[@]}" ]; then
+            CHOSEN="${items[$((a - 1))]}"; return 0
+        fi
+        echo "!! no such number." >&2; return 1
+    fi
+    if [ "$what" = probe ]; then
+        echo "   choose one:  --probe <id>   (or PICOLAB_PROBE=<id>);  list:  $ME devices" >&2
+    else
+        echo "   choose one:  --board <id>   (or PICOLAB_BOARD=<id>);  list:  $ME devices" >&2
+    fi
+    return 1
+}
+
+# Pick the debug probe. Sets RP_PROBE, PROBE_SERIAL, PROBE_TTY, PROBE_MODEL.
+# Never picks a probe sitting in BOOTSEL (OpenOCD could not use it anyway).
+resolve_probe() {
+    local sel="${PROBE_SEL:-}" line i=0
+    local -a running=() bootsel=() m=()
+    while IFS= read -r line; do
+        case "$line" in
+            probe$'\t'*)         running+=("$line") ;;
+            probe-bootsel$'\t'*) bootsel+=("$line") ;;
+        esac
+    done < <(rp_usb_devices)
+    if [ -n "$sel" ]; then
+        for line in "${running[@]}"; do
+            i=$((i + 1))
+            if match_id "$sel" "$line" "$i"; then m+=("$line"); fi
+        done
+        if [ "${#m[@]}" -eq 0 ]; then
+            for line in "${bootsel[@]}"; do
+                if match_id "$sel" "$line" ""; then
+                    echo "!! the probe '$sel' is in BOOTSEL mode — finish its firmware update, then replug it." >&2
+                    return 1
+                fi
+            done
+            echo "!! no debug probe matches '$sel'." >&2
+            echo "   If it is a saved choice, update it:  $ME use probe <id>   (or: $ME use --clear)" >&2
+            echo "   Connected probes:  $ME devices" >&2
+            return 1
+        fi
+        if [ "${#m[@]}" -gt 1 ]; then
+            echo "!! '$sel' matches ${#m[@]} probes — use the full serial:" >&2
+            for line in "${m[@]}"; do echo "   $(fmt_device "$line")" >&2; done
+            return 1
+        fi
+        RP_PROBE="${m[0]}"
+    else
+        case "${#running[@]}" in
+            1) RP_PROBE="${running[0]}" ;;
+            0)
+                if [ "${#bootsel[@]}" -gt 0 ]; then
+                    echo "!! the debug probe is in BOOTSEL mode (2e8a:000f) — finish its firmware" >&2
+                    echo "   update, then replug it. (picolab does not flash the probe.)" >&2
+                else
+                    echo "!! no debug probe found on USB — plug the PicoGremlin / Debug Probe in." >&2
+                    echo "   ...or use a plain Pico with:  $ME flash --direct" >&2
+                fi
+                return 1 ;;
+            *)
+                choose_device probe "${running[@]}" || return 1
+                RP_PROBE="$CHOSEN" ;;
+        esac
+    fi
+    IFS=$'\t' read -r _ PROBE_SERIAL _ _ _ PROBE_MODEL PROBE_TTY _ <<<"$RP_PROBE"
+    remember_probe_serial "$PROBE_SERIAL"
+    return 0
+}
+
+# Pick the target board for the probe-free path. Never a probe, not even one in
+# BOOTSEL: its serial is remembered, so it is never a candidate.
+resolve_usb_target() {
+    local sel="${BOARD_SEL:-}" line p i=0 pser=""
+    local -a cands=() probes=() m=()
+    while IFS= read -r line; do
+        case "$line" in
+            target$'\t'*|bootsel$'\t'*)              cands+=("$line") ;;
+            probe$'\t'*|probe-bootsel$'\t'*)         probes+=("$line") ;;
+        esac
+    done < <(rp_usb_devices)
+    if [ -n "$sel" ]; then
+        # Safety: a probe's serial must never select a target.
+        for p in "${probes[@]}"; do
+            if match_id "$sel" "$p" ""; then
+                IFS=$'\t' read -r _ pser _ <<<"$p"
+                echo "!! '$sel' is the debug probe (${pser:-?}), not a target board." >&2
+                echo "   picolab never writes the probe's own flash." >&2
+                return 1
+            fi
+        done
+        for line in "${cands[@]}"; do
+            i=$((i + 1))
+            if match_id "$sel" "$line" "$i"; then m+=("$line"); fi
+        done
+        case "${#m[@]}" in
+            1) RP_TARGET="${m[0]}" ;;
+            0) echo "!! no target board matches '$sel'." >&2
+               echo "   If it is a saved choice, update it:  $ME use board <id>   (or: $ME use --clear)" >&2
+               echo "   Connected boards:  $ME devices" >&2
+               return 1 ;;
+            *) echo "!! '$sel' matches ${#m[@]} target boards — use the full serial:" >&2
+               for line in "${m[@]}"; do echo "   $(fmt_device "$line")" >&2; done
+               return 1 ;;
+        esac
+    else
+        case "${#cands[@]}" in
+            1) RP_TARGET="${cands[0]}" ;;
+            0) if [ "${#probes[@]}" -gt 0 ]; then
+                   echo "!! no target board on USB — only the debug probe is connected, and picolab" >&2
+                   echo "   never flashes the debugger. Plug the target Pico's own USB cable in" >&2
+                   echo "   (running or in BOOTSEL), then retry." >&2
+                   echo "   (To update the probe's own firmware, use its repo's './pg flash'.)" >&2
+               else
+                   echo "!! no target board found on USB — plug the Pico's own USB cable in" >&2
+                   echo "   (running or in BOOTSEL), then retry." >&2
+               fi
+               return 1 ;;
+            *) choose_device "target board" "${cands[@]}" || return 1
+               RP_TARGET="$CHOSEN" ;;
+        esac
+    fi
+    IFS=$'\t' read -r _ TARGET_SERIAL _ _ _ TARGET_MODEL TARGET_TTY _ <<<"$RP_TARGET"
+    case "$RP_TARGET" in
+        bootsel$'\t'*)
+            echo "   note: ${TARGET_SERIAL:-that board} is in BOOTSEL and is not a remembered probe —" >&2
+            echo "         treating it as the target." >&2 ;;
+    esac
+    return 0
+}
+
+# OpenOCD args that pin the probe by serial (stable across replug and reboot).
+set_ocd_selection() {
+    local ser="${1:-}"
+    if [ -n "$ser" ]; then
+        OCD_SEL=(-c "adapter serial $ser")
+        OCD_SEL_SHOW="-c 'adapter serial $ser'"
+    else
+        OCD_SEL=(); OCD_SEL_SHOW=""
+    fi
+}
+
+devices_cmd() {
+    remember_running_probes
+    local line i=0
+    local -a probes=() targets=()
+    while IFS= read -r line; do
+        case "$line" in
+            probe$'\t'*|probe-bootsel$'\t'*) probes+=("$line") ;;
+            target$'\t'*|bootsel$'\t'*)      targets+=("$line") ;;
+        esac
+    done < <(rp_usb_devices)
+    echo "${C_BOLD}Debug probes${C_OFF} — SWD path (flash / debug / ocd)"
+    if [ "${#probes[@]}" -eq 0 ]; then
+        echo "   none connected"
+    else
+        for line in "${probes[@]}"; do
+            if [ "${line%%$'\t'*}" = probe ]; then
+                i=$((i + 1)); printf '  [%d] %s' "$i" "$(fmt_device "$line")"
+                if [ -n "${PROBE_SEL:-}" ]; then
+                    if match_id "$PROBE_SEL" "$line" "$i"; then printf '  %s<- selected%s' "$C_OK" "$C_OFF"; fi
+                fi
+                echo
+            else
+                printf '  [-] %s\n' "$(fmt_device "$line")"
+            fi
+        done
+    fi
+    echo
+    echo "${C_BOLD}Target boards${C_OFF} — probe-free path (flash --direct / monitor usb)"
+    i=0
+    if [ "${#targets[@]}" -eq 0 ]; then
+        echo "   none connected"
+    else
+        for line in "${targets[@]}"; do
+            i=$((i + 1)); printf '  [%d] %s' "$i" "$(fmt_device "$line")"
+            if [ -n "${BOARD_SEL:-}" ]; then
+                if match_id "$BOARD_SEL" "$line" "$i"; then printf '  %s<- selected%s' "$C_OK" "$C_OFF"; fi
+            fi
+            echo
+        done
+    fi
+    echo
+    echo "Choose:  $ME flash --probe <id> ...            save it:  $ME use probe <id>"
+    echo "         $ME flash --direct --board <id> ...   save it:  $ME use board <id>"
+    echo "An id is the serial, part of it (4+ characters), or [n].  Reset: $ME use --clear"
+}
+
+use_cmd() {
+    local what="${1:-}" id="${2:-}"
+    case "$what" in
+        ""|status)
+            echo "probe: ${PROBE_SEL:-<automatic>}   board: ${BOARD_SEL:-<automatic>}"
+            echo "usage: $ME use probe <id> | use board <id> | use --clear"
+            return 0 ;;
+        --clear|clear)
+            env_write PICOLAB_PROBE ""
+            env_write PICOLAB_BOARD ""
+            echo ">> cleared the saved probe/board choice."; return 0 ;;
+        probe|board) ;;
+        *) echo "usage: $ME use probe <id> | use board <id> | use --clear" >&2; exit 2 ;;
+    esac
+    [ -n "$id" ] || { echo "usage: $ME use $what <id>   (list ids: $ME devices)" >&2; exit 2; }
+    if [ "$what" = probe ]; then
+        PROBE_SEL="$id"; resolve_probe || exit 1
+        env_write PICOLAB_PROBE "$PROBE_SERIAL"
+        echo ">> saved probe $PROBE_SERIAL — used by flash/debug/ocd/monitor/la."
+    else
+        BOARD_SEL="$id"; resolve_usb_target || exit 1
+        env_write PICOLAB_BOARD "$TARGET_SERIAL"
+        echo ">> saved target $TARGET_SERIAL — used by flash --direct and monitor usb."
+    fi
+}
+
 
 # If OPENOCD_SCRIPTS isn't exported, fall back to the Pi-fork install under ~/.pico-sdk.
 ocd_scripts_arg() {
@@ -297,6 +661,17 @@ picotool_has_usb() {
     return 0
 }
 
+# Does this picotool accept `--ser` (select by USB serial)? Every 2.x does; an old
+# distro build may not, so fall back to --bus/--address rather than failing.
+picotool_has_ser() {
+    local pt="$1"
+    case "$pt" in
+        */*) [ -x "$pt" ] || return 1 ;;
+        *)   pt="$(command -v "$pt" 2>/dev/null || true)"; [ -n "$pt" ] || return 1 ;;
+    esac
+    "$pt" load --help 2>&1 | grep -q -- '--ser'
+}
+
 # Building needs the Pico SDK. Fail early with copy-paste setup rather than letting
 # CMake error cryptically deep in pico_sdk_import.cmake.
 require_sdk() {
@@ -325,6 +700,25 @@ freertos_kernel_dir() {
     else for r in "${LAB_ROOTS[@]}"; do cands+=("$r/lib/FreeRTOS-Kernel"); done; fi
     for k in "${cands[@]}"; do [ -f "$k/tasks.c" ] && { echo "$k"; return 0; }; done
     return 1
+}
+
+# The course pins one kernel revision, and the ELF records it: the firmware prints
+# kernel=<version>, so a checkout at a different revision is a visible mismatch,
+# not a preference. A lab that genuinely needs another revision can say so with
+# FREERTOS_KERNEL_VERSION (the leading V is optional); every check and every
+# message then uses that value instead of the default.
+freertos_version_norm() {
+    local v="${1:-}"; v="${v#V}"; v="${v#v}"
+    printf 'V%s' "$v"
+}
+FREERTOS_PINNED="$(freertos_version_norm "${FREERTOS_KERNEL_VERSION:-11.3.1}")"
+# One checkout per revision: two courses can pin different kernels without either
+# one having to replace the other, and the path states what it contains.
+freertos_install_dir() { printf '%s' "$HOME/.pico-sdk/freertos/FreeRTOS-Kernel-${FREERTOS_PINNED}"; }
+freertos_kernel_version() {
+    local k; k="$(freertos_kernel_dir)" || return 1
+    sed -n 's/^#define[[:space:]]*tskKERNEL_VERSION_NUMBER[[:space:]]*"\(.*\)"/\1/p' \
+        "$k/include/task.h" 2>/dev/null | head -1
 }
 # Echoes the RP2350 ARM non-TrustZone port's import file. Candidate list mirrors the
 # probe in l5-freertos-tasks/CMakeLists.txt (the path moved between kernel releases).
@@ -381,6 +775,9 @@ known_knobs() {
       # `set -o pipefail` — grep exiting 1 (no match) is a normal result here.
       { all_cmakes | xargs -r grep -hoE 'foreach\(opt[^)]*\)' 2>/dev/null \
           | sed -E 's/foreach\(opt//; s/\)//' || true; }
+      # option(NAME "…" ON) declares a boolean knob; student commands name it too.
+      { all_cmakes | xargs -r grep -hoE 'option\([A-Za-z0-9_]+' 2>/dev/null \
+          | sed -E 's/option\(//' || true; }
     } | tr ' ' '\n' | sed '/^$/d' | sort -u
 }
 
@@ -571,9 +968,13 @@ program_image() {
                exit 2 ;;
     esac
     [ -f "$img" ] || { echo "!! no such file: $img" >&2; exit 1; }
+    # Which probe? With several on USB, OpenOCD would otherwise take the first one.
+    resolve_probe || exit 1
+    set_ocd_selection "$PROBE_SERIAL"
     # A `picolab ocd` server already owns the probe — go through it instead of starting
     # a second OpenOCD (which would fail: only one program can hold the probe).
     if ocd_server_up; then
+        [ -n "${PROBE_SEL:-}" ] && echo "   note: a '$ME ocd' server already owns a probe — that server decides which one." >&2
         case "$img" in
             *.elf) flash_via_server "$img"; return ;;
             *) echo "!! the OpenOCD server ($ME ocd) holds the probe — flash the .elf through it," >&2
@@ -582,6 +983,7 @@ program_image() {
         esac
     fi
     echo ">> flashing $img over SWD at $ADAPTER_SPEED kHz (the Pico must be powered)"
+    echo "   probe: ${PROBE_MODEL:-?}  serial ${PROBE_SERIAL:-?} — the target is the chip on its SWD wires"
     explain "OpenOCD drives the 2 SWD wires through the probe: halts the RP2350, erases + writes the .elf into its flash, reads it back to verify, resets — your program starts"
     local s=(); mapfile -t s < <(ocd_scripts_arg)
     # Tee the log so we can recognise one specific failure and name it. When the probe's
@@ -592,10 +994,10 @@ program_image() {
     # OpenOCD 0.12 may then segfault (exit 139). Too high a speed is one cause; on the
     # course probe, out-of-order replies are another — CMSIS_DAP_QUIRK=1 (default) fixes those.
     local log rc=0; log="$(mktemp)"
-    show "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" \
+    show "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" $OCD_SEL_SHOW -f "$OCD_TARGET" \
         -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW -c "\"program $img verify reset exit\""
     set +e
-    "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" \
+    "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" "${OCD_SEL[@]}" -f "$OCD_TARGET" \
         -c "adapter speed $ADAPTER_SPEED" "${OCD_QUIRK[@]}" \
         -c "program \"$img\" verify reset exit" 2>&1 | tee "$log" | ocd_color nohint
     rc=${PIPESTATUS[0]}
@@ -611,51 +1013,6 @@ program_image() {
     [ "$rc" -eq 0 ] || exit "$rc"
 }
 
-# Echo picotool device-selection args (--bus N --address N) for the TARGET device.
-# The Debug Probe/PicoGremlin is itself an RP-series device on 2e8a, so with both on USB
-# an unqualified `picotool load -f` refuses: "requires a single RP-series device".
-# Pick the RP-series device whose product string is NOT the CMSIS-DAP probe. Returns
-# non-zero (no args) when there is not exactly one such device.
-# USB devices that could be a *target* board for picotool — every RP-series device EXCEPT
-# the debug probe. One line each: <bus> <devnum> <pid> <product> (tab-separated). Probes
-# are recognised by product name; the PIDs are the RP-series ones (000a included: an
-# RP2040 console is still a target, never a probe).
-rp_targets() {
-    local d v model
-    for d in /sys/bus/usb/devices/*; do
-        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
-        v="$(cat "$d/idProduct" 2>/dev/null)"
-        case "$v" in 0003|0004|0005|0009|000a|000c|000f) ;; *) continue ;; esac   # RP-series PIDs
-        model="$(cat "$d/product" 2>/dev/null || true)"
-        printf '%s' "$model" | grep -qiE 'cmsis|debug.probe|logicanalyzer' && continue
-        printf '%s\t%s\t%s\t%s\n' "$(cat "$d/busnum" 2>/dev/null)" "$(cat "$d/devnum" 2>/dev/null)" "$v" "$model"
-    done
-}
-# The single target board on USB, as picotool's --bus/--address selection: prints it and
-# returns 0; 1 when there is none; 2 when several are attached. `picotool load` is NEVER
-# run without this selection — the probe answers picotool too (runtime-reset interface),
-# so with no target pinned picotool would flash the debugger itself.
-picotool_target_args() {
-    local found=() b a; mapfile -t found < <(rp_targets)
-    case "${#found[@]}" in
-        1) IFS=$'\t' read -r b a _ <<<"${found[0]}"; printf -- '--bus\n%s\n--address\n%s\n' "$b" "$a"; return 0 ;;
-        0) return 1 ;;
-        *) return 2 ;;
-    esac
-}
-
-# Which RP chip is the target board on USB? Prints rp2040 | rp2350 | nothing. Uses the same
-# probe-excluding scan, so the family check can never read the probe by mistake.
-# PIDs: 0003/0004/000a = RP2040 family; 000f/0005/0009 = RP2350.
-usb_board_family() {
-    local found=() pid; mapfile -t found < <(rp_targets)
-    [ "${#found[@]}" -gt 0 ] || return 1
-    IFS=$'\t' read -r _ _ pid _ <<<"${found[0]}"
-    case "$pid" in
-        0003|0004|000a) echo rp2040 ;;
-        000f|0005|0009) echo rp2350 ;;
-    esac
-}
 # Board name -> chip family (PICO_BOARD values).
 board_family() {
     case "$1" in
@@ -670,7 +1027,7 @@ board_family() {
 # bootloader by itself (picotool >= 1.1, no BOOTSEL button needed); -x runs the new image
 # afterwards. Accepts .uf2, .elf, .hex or .bin.
 flash_no_probe() {
-    local img="$1" pt; local -a sel=()
+    local img="$1" pt
     [ -f "$img" ] || { echo "!! no such file: $img" >&2; exit 1; }
     if ! pt="$(picotool_bin)"; then
         case "$img" in
@@ -687,16 +1044,20 @@ flash_no_probe() {
     fi
     # Firmware/board mismatch: an RP2350 image cannot boot on an RP2040 (or vice versa) —
     # the board just stays in BOOTSEL and no serial port appears. Catch it before writing.
+    # Select the board FIRST, so the check reads the board that will actually be written.
+    resolve_usb_target || exit 1
+    local bus="" dev="" ser="" pid="" prod=""
+    IFS=$'\t' read -r _ ser bus dev pid prod _ _ <<<"$RP_TARGET"
     local want_board="" want_fam="" have_fam=""
     if [ -n "${BUILD_DIR:-}" ] && [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
         want_board="$(sed -n 's/^PICO_BOARD:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -1)"
         want_fam="$(board_family "$want_board")"
     fi
-    have_fam="$(usb_board_family || true)"
+    have_fam="$(pid_family "$pid")"
     if [ -n "$want_fam" ] && [ -n "$have_fam" ] && [ "$want_fam" != "$have_fam" ]; then
         echo "!! firmware/board mismatch: this image is built for PICO_BOARD=${want_board:-?} ($want_fam)," >&2
-        echo "   but the board on USB is an $have_fam. That image cannot boot there — the board" >&2
-        echo "   just stays in BOOTSEL, and no serial port appears." >&2
+        echo "   but the selected board (${ser:-?}) is an $have_fam. That image cannot boot there —" >&2
+        echo "   the board just stays in BOOTSEL, and no serial port appears." >&2
         case "$have_fam" in
             rp2040) echo "   Rebuild for this board:  $ME build <lab> PICO_BOARD=pico   (then flash again)" >&2 ;;
             rp2350) echo "   Rebuild for this board:  $ME build <lab> PICO_BOARD=pico2_w   (then flash again)" >&2 ;;
@@ -704,35 +1065,23 @@ flash_no_probe() {
         echo "   ...or connect the board the firmware was built for." >&2
         exit 1
     fi
-    # Pre-check WHICH board picotool will get, and never run an unqualified `load`: the
-    # probe answers picotool too while its firmware runs (runtime-reset interface), so with
-    # no target pinned picotool would flash the debugger itself.  Exactly one target -> pin
-    # it with --bus/--address (-f must follow them, see the probe-free test); none, or
-    # several -> stop here and say what to do.
-    local sel_out="" sel_rc=0
-    sel_out="$(picotool_target_args)" || sel_rc=$?
-    if [ "$sel_rc" = 1 ]; then
-        if probe_present; then
-            echo "!! no target board on USB — only the debug probe is connected, and picolab" >&2
-            echo "   never flashes the debugger.  Plug the target Pico's own USB cable in" >&2
-            echo "   (running or in BOOTSEL), then retry." >&2
-            echo "   (To update the probe's own firmware, use its repo's './pg flash'.)" >&2
-        else
-            echo "!! no target board found on USB — plug the Pico's own USB cable in" >&2
-            echo "   (running or in BOOTSEL), then retry." >&2
-        fi
-        exit 1
-    elif [ "$sel_rc" = 2 ]; then
-        echo "!! several RP-series boards are on USB — picotool needs exactly one target:" >&2
-        while read -r b a pid prod; do
-            echo "   bus $b, address $a  ($prod)" >&2
-        done < <(rp_targets)
-        echo "   Unplug the extras, then retry." >&2
+    # Pin the device by SERIAL. It is the chip ID, so it survives the -f reboot into
+    # BOOTSEL, where the USB bus address changes. Without a serial, fall back to the
+    # current bus/address (and never run an unqualified `load`: the probe answers
+    # picotool too, so that would flash the debugger itself).
+    local -a sel=()
+    if [ -n "$ser" ] && picotool_has_ser "$pt"; then
+        sel=(--ser "$ser")
+    elif [ -n "$bus" ] && [ -n "$dev" ]; then
+        sel=(--bus "$bus" --address "$dev")
+        [ -n "$ser" ] && echo "${C_WARN}   note: this picotool has no --ser — pinning by bus/address instead.${C_OFF}" >&2
+        [ -z "$ser" ] && echo "${C_WARN}   note: this board reports no USB serial — pinning it by bus/address.${C_OFF}" >&2
+    else
+        echo "!! the selected board has no serial and no USB address — cannot pin it." >&2
         exit 1
     fi
-    [ -n "$sel_out" ] && mapfile -t sel <<<"$sel_out"
     echo ">> flashing $img with picotool over USB (no debug probe)"
-    [ "${#sel[@]}" -gt 0 ] && echo "   target: ${sel[*]}"
+    echo "   target: ${prod:-RP-series board}  serial ${ser:-?}  (usb ${bus}:${dev}) — NOT the debug probe"
     explain "picotool reboots the chip into its bootloader if needed (-f), writes the image over USB, then starts it (-x) — no SWD, no OpenOCD, no probe"
     show "$pt" load "${sel[@]}" -f -x "$img"
     if ! "$pt" load "${sel[@]}" -f -x "$img"; then
@@ -796,6 +1145,45 @@ flash_via_server() {
 # terminal (it shows the probe, SWD, GDB connections, flashing, errors), and run
 # build/flash/debug in another — those detect it and connect to it instead of
 # starting their own OpenOCD.
+# ── picosim-bridge ────────────────────────────────────────────────────────────
+# The course web page runs on the lab server, which cannot reach your USB. The browser
+# can: it connects to this tiny local relay, which forwards to OpenOCD here. So the same
+# in-browser debugger drives the board without exposing this machine to the network.
+bridge_bin() {
+    local c
+    [ -n "${PICOLAB_BRIDGE:-}" ] && [ -x "$PICOLAB_BRIDGE" ] && { printf '%s' "$PICOLAB_BRIDGE"; return 0; }
+    for c in picosim-bridge "$HOME/.local/bin/picosim-bridge"; do
+        if command -v "$c" >/dev/null 2>&1; then command -v "$c"; return 0; fi
+        [ -x "$c" ] && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+BRIDGE_UP=""
+start_bridge() {
+    local b port
+    port="${PICOLAB_BRIDGE_PORT:-8092}"
+    if ! b="$(bridge_bin)"; then
+        echo "   bridge: not installed — the web page can't reach the board from the browser"
+        echo "           install it with:  $ME install --bridge   (or set PICOLAB_BRIDGE=/path/to/picosim-bridge)"
+        return 0
+    fi
+    # One bridge per machine: reuse one that is already listening.
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "   bridge: already running on ws://127.0.0.1:$port"
+        return 0
+    fi
+    "$b" --port "$port" >"$PL_CACHE/bridge.log" 2>&1 &
+    BRIDGE_UP=$!
+    explain "picosim-bridge is a local WebSocket relay: the course web page (in your browser) connects to it and it talks to OpenOCD here — that is how the board is debugged in the browser without exposing this machine"
+    echo "   bridge: ws://127.0.0.1:$port  (for the course web page)  pid $BRIDGE_UP"
+}
+
+stop_bridge() {
+    if [ -n "$BRIDGE_UP" ]; then kill "$BRIDGE_UP" 2>/dev/null || true; fi
+    BRIDGE_UP=""
+}
+
 ocd_server() {
     if ocd_server_up; then
         # A server is already listening — usually the student's other terminal, or one left
@@ -834,41 +1222,73 @@ ocd_server() {
             exit 0
         fi
     fi
+    resolve_probe || exit 1
+    set_ocd_selection "$PROBE_SERIAL"
     local s=(); mapfile -t s < <(ocd_scripts_arg)
     echo ">> OpenOCD server — leave this terminal open; build/flash/debug from another one."
     echo "   GDB: localhost:3333   telnet: localhost:4444   Ctrl-C to stop. (the Pico must be powered)"
+    echo "   probe: ${PROBE_MODEL:-?}  serial ${PROBE_SERIAL:-?}"
     explain "OpenOCD opens the probe, connects to the RP2350 over SWD ('Examination succeed'), then waits for flash/debug requests from the other terminal"
+    start_bridge
+    trap 'stop_bridge' EXIT INT TERM
     local st
     while true; do
-        show "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW
+        show "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" $OCD_SEL_SHOW -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW
         set +e
         # No pipefail for this pipeline: when another terminal takes over (its
         # `picolab ocd --force` kills this OpenOCD), bash under pipefail prints a stray
         # "Done <pipeline>" job notice right where the goodbye message goes. PIPESTATUS
         # below is unaffected by the option.
         set +o pipefail
-        "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" \
+        "$(openocd_bin)" "${s[@]}" -f "$OCD_IFACE" "${OCD_SEL[@]}" -f "$OCD_TARGET" \
             -c "adapter speed $ADAPTER_SPEED" "${OCD_QUIRK[@]}" 2>&1 | ocd_color server
         st=("${PIPESTATUS[@]}")
         set -o pipefail
         set -e
-        # Status 3 = the probe vanished or was never there: OpenOCD is dead in the water.
-        # Stop it (it may still be polling), wait for the probe to come back, start again.
-        [ "${st[1]}" = 3 ] || break
-        pkill -x openocd 2>/dev/null || true
-        if ! probe_present; then
-            echo "${C_WARN}>> waiting for the probe to appear on USB — plug it in (Ctrl-C to give up)...${C_OFF}"
-            until probe_present; do sleep 1; done
-            sleep 1   # let the kernel finish enumerating it
-            echo "${C_OK}>> probe is back — restarting OpenOCD${C_OFF}"
-        else
-            sleep 2   # it's there but OpenOCD couldn't use it yet — retry shortly
-            echo ">> retrying"
+        # Status 3 = the probe vanished: stop, wait for it on USB, then start again.
+        if [ "${st[1]}" = 3 ]; then
+            pkill -x openocd 2>/dev/null || true
+            if ! probe_present; then
+                echo "${C_WARN}>> waiting for the probe to appear on USB — plug it in (Ctrl-C to give up)...${C_OFF}"
+                until probe_present; do sleep 1; done
+                sleep 1   # let the kernel finish enumerating it
+                # Auto-selection follows the probe that came back. An explicit
+                # --probe/saved selection stays pinned to that serial.
+                if [ -z "${PROBE_SEL:-}" ] && resolve_probe; then
+                    set_ocd_selection "$PROBE_SERIAL"
+                    echo "   using ${PROBE_MODEL:-probe}  serial ${PROBE_SERIAL:-?}"
+                fi
+                echo "${C_OK}>> probe is back — restarting OpenOCD${C_OFF}"
+            else
+                sleep 2   # it's there but OpenOCD couldn't use it yet — retry shortly
+                echo ">> retrying"
+            fi
+            continue
         fi
+        # OpenOCD's own status (PIPESTATUS[0]; st[1] is the colour filter, which exits 3
+        # for a vanished probe). 0 = a clean exit (e.g. after `program … exit`): stop.
+        # (An `if`, not `[ … ] && break`: under `set -e` a false test would exit the script.)
+        if [ "${st[0]}" = 0 ]; then break; fi
+        # Killed by a signal (>= 128): Ctrl-C here (130), or another terminal's
+        # `picolab ocd --force` taking over (143). Deliberate either way — stop; retrying
+        # would only fight the new server for port 4444.
+        if [ "${st[0]}" -ge 128 ]; then
+            echo ">> OpenOCD was stopped (killed) — this terminal's server ends here."
+            break
+        fi
+        # Anything else is almost always the *target* (not powered yet, SWD cable off,
+        # held in reset). Keep the server and the bridge up and keep trying, so the
+        # student can power the board and connect whenever they are ready.
+        echo "${C_WARN}>> OpenOCD could not reach the target — is the board powered, and are SWCLK/SWDIO/GND connected?${C_OFF}"
+        echo "   retrying in 3 s… (the bridge stays up for the course web page)"
+        sleep 3
     done
 }
 
 flash_target() {
+    # Choose the probe BEFORE a long build: an invalid/ambiguous --probe should not
+    # cost a compile first.
+    if [ "$PROBE_FREE" != 1 ]; then resolve_probe || exit 1; set_ocd_selection "$PROBE_SERIAL"; fi
     pick_elf "${1:-}" flash
     if [ "$PROBE_FREE" = 1 ]; then        # --direct (--uf2/--picotool are aliases): straight over USB
         flash_no_probe "$ELF"
@@ -888,6 +1308,9 @@ load_image() {
 
 debug_target() {
     local elf gdb
+    # Choose the probe BEFORE a long build (an invalid --probe should fail fast).
+    resolve_probe || exit 1
+    set_ocd_selection "$PROBE_SERIAL"
     pick_elf "${1:-}" debug; elf="$ELF"
     gdb="$(gdb_bin)"   # none installed: gdb_bin prints the fix and this assignment stops here
     # Build type: ask the build's cache — but only if there IS one. A named .elf has no
@@ -905,12 +1328,16 @@ debug_target() {
         fi ;;
     esac
 
+    # Which probe? With several on USB, OpenOCD would otherwise take the first one.
+    resolve_probe || exit 1
+    set_ocd_selection "$PROBE_SERIAL"
+
     # GDB launches OpenOCD itself as a "pipe" subprocess: GDB talks to it over the
     # pipe's stdio instead of a TCP port, so there's no separate server to start or
     # leftover process to kill — quit GDB and OpenOCD dies with it. OpenOCD's own
     # chatter is sent to debug.openocd.log so it doesn't clutter the GDB console.
     local s=(); mapfile -t s < <(ocd_scripts_arg)
-    local ocd_cmd="$(openocd_bin) ${s[*]} -f $OCD_IFACE -f $OCD_TARGET \
+    local ocd_cmd="$(openocd_bin) ${s[*]} -f $OCD_IFACE $OCD_SEL_SHOW -f $OCD_TARGET \
         -c 'adapter speed $ADAPTER_SPEED' -c 'gdb port pipe; log_output $BUILD_DIR/debug.openocd.log'"
     [ "$CMSIS_DAP_QUIRK" = 1 ] && ocd_cmd+=" -c init -c 'cmsis-dap quirk enable'"   # after gdb port: that one is config-only
 
@@ -981,7 +1408,7 @@ debug_target() {
 # every stop it redraws source, variables, stack, registers and the instructions — so a
 # student sees the machine state without typing commands, and each panel is still just
 # GDB underneath. `picolab dashboard` lends it a terminal of its own.
-PL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/picolab"
+# (PL_CACHE is defined near the top — the device/probe cache needs it too.)
 # Compilers put their scratch files in TMPDIR (default /tmp). On machines where /tmp is a
 # small tmpfs — or has a per-user quota, as on the course benches — a full one fails the
 # first gcc step with EDQUOT mid-build. Keep that scratch on real disk instead, unless the
@@ -1133,21 +1560,48 @@ monitor() {
         usb|pico|cdc)     dev=""; prefer="usb" ;;
         probe|uart|bridge) dev=""; prefer="probe" ;;
     esac
+    # Naming a target board means its own USB-CDC (that is the only port it owns).
+    if [ -z "$dev" ] && [ -z "$prefer" ] && [ -n "${BOARD_SEL:-}" ]; then prefer="usb"; fi
     if [ -z "$dev" ]; then
         if [ "$prefer" = usb ]; then
+            # A chosen target board (--board / PICOLAB_BOARD) names its own CDC port.
+            # With several boards, never take the first one's port.
+            local explicit_board=0
+            [ -n "${BOARD_SEL:-}" ] && explicit_board=1
+            if [ "$explicit_board" = 1 ] || [ "$(target_count)" -gt 1 ]; then
+                resolve_usb_target || exit 1
+                dev="$TARGET_TTY"; kind="the selected Pico's USB-CDC (serial ${TARGET_SERIAL:-?})"
+                if [ -z "$dev" ]; then
+                    echo "!! the selected target ${TARGET_SERIAL:-?} has no USB-CDC port." >&2
+                    echo "   It may be in BOOTSEL (a disk, not a serial port), or its firmware does" >&2
+                    echo "   not enable USB stdio.  Read the probe's UART bridge instead: $ME monitor probe" >&2
+                    exit 1
+                fi
+            fi
             # A just-flashed board reboots; USB-CDC re-enumerates a second or two later, so
             # give it a moment before declaring the port missing.
             local i=0
-            while [ "$i" -lt 10 ]; do
+            while [ -z "$dev" ] && [ "$i" -lt 10 ]; do
                 dev="$(find_acm_by_pid '0009|000a' pico || true)"
                 [ -n "$dev" ] && break
                 [ "$i" -eq 2 ] && echo ">> waiting for the Pico's USB-CDC to appear..."
                 i=$((i + 1)); sleep 0.5
             done
             [ -n "$dev" ] || dev="$(find_pico_by_id || true)"
-            kind="the Pico's own USB-CDC"
+            [ -n "$kind" ] || kind="the Pico's own USB-CDC"
         else
-            dev="$(find_acm_by_pid 000c        || true)"; kind="Debug Probe UART bridge"
+            # A chosen probe names its own bridge; with several probes, never grab the
+            # first one's port (that is how you watch the wrong board).
+            if [ -n "${PROBE_SEL:-}" ] || [ "$(probe_count)" -gt 1 ]; then
+                resolve_probe || exit 1
+                dev="$PROBE_TTY"; kind="the selected probe's UART bridge (serial ${PROBE_SERIAL:-?})"
+                if [ -z "$dev" ]; then
+                    echo "!! the selected probe ${PROBE_SERIAL:-?} has no serial bridge port." >&2
+                    echo "   (probe firmware without a UART bridge?)  Try: $ME monitor usb" >&2
+                    exit 1
+                fi
+            fi
+            [ -n "$dev" ] || { dev="$(find_acm_by_pid 000c        || true)"; kind="Debug Probe UART bridge"; }
             [ -n "$dev" ] || { dev="$(find_acm_by_pid 0009 probe || true)"; kind="probe UART bridge (CMSIS-DAP firmware on PID 0009)"; }
             [ -n "$dev" ] || { dev="$(find_acm_by_pid '0009|000a' pico || true)"; kind="the Pico's own USB-CDC"; }
         fi
@@ -1196,11 +1650,29 @@ la_cmd() {
     # Same board as OpenOCD/monitor: PICOGREMLIN_SERIAL is the RP2350 OTP chip id, which the
     # la tools use to pick this probe's if03 port on a multi-probe bench.
     if [ -z "${PICOGREMLIN_SERIAL:-}" ]; then
-        for d in /sys/bus/usb/devices/*; do
+        # Honour the selected probe; with several probes never take the first one.
+        if [ -n "${PROBE_SEL:-}" ] || [ "$(probe_count)" -gt 1 ]; then
+            resolve_probe || exit 1
+            export PICOGREMLIN_SERIAL="$PROBE_SERIAL"
+        fi
+    fi
+    if [ -z "${PICOGREMLIN_SERIAL:-}" ]; then
+        for d in "$RP_USB_ROOT"/*; do
             [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
             grep -qiE 'logicanalyzer' "$d/product" 2>/dev/null || continue
             ser="$(cat "$d/serial" 2>/dev/null)"; [ -n "$ser" ] && { export PICOGREMLIN_SERIAL="$ser"; break; }
         done
+    fi
+    # A debug session can leave the target halted, which makes LA/ADC traces flat.
+    if command -v pgrep >/dev/null 2>&1; then
+        local ocd
+        ocd="$(pgrep -af openocd 2>/dev/null || true)"
+        if [ -n "$ocd" ]; then
+            if [ -z "${PICOGREMLIN_SERIAL:-}" ] || printf '%s' "$ocd" | grep -qi "$PICOGREMLIN_SERIAL"; then
+                echo "   note: OpenOCD is running — if it halted the target the capture shows no" >&2
+                echo "         activity. Resume it (monitor reset run) or stop that debug session." >&2
+            fi
+        fi
     fi
     show "$b" "$@"
     exec "$b" "$@"
@@ -1627,9 +2099,21 @@ fix_freertos() {
 # No course repo / no kernel submodule: clone the Raspberry Pi FreeRTOS-Kernel fork (it ships
 # the RP2350 port in-tree) and record FREERTOS_KERNEL_PATH in picolab's env file.
 fix_freertos_global() {
-    local dest="$HOME/.pico-sdk/freertos/FreeRTOS-Kernel"
-    if propose "get the FreeRTOS kernel (RP2350 port in-tree) and set FREERTOS_KERNEL_PATH" \
-        "[ -f '$dest/tasks.c' ] || { mkdir -p '$(dirname "$dest")' && git clone --depth 1 https://github.com/raspberrypi/FreeRTOS-Kernel.git '$dest'; }"; then
+    local dest; dest="$(freertos_install_dir)"
+    if propose "get FreeRTOS $FREERTOS_PINNED (RP2350 port) and set FREERTOS_KERNEL_PATH" \
+        "[ -f '$dest/tasks.c' ] || { mkdir -p '$(dirname "$dest")' && git clone --depth 1 --branch $FREERTOS_PINNED https://github.com/FreeRTOS/FreeRTOS-Kernel.git '$dest' && git -C '$dest' submodule update --init --depth 1 portable/ThirdParty/Community-Supported-Ports; }"; then
+        env_write FREERTOS_KERNEL_PATH "$dest"; rc_source_env
+        echo "   active for picolab now, and in new shells"
+    fi
+}
+# The kernel is present and has its port, but at the wrong revision. Replace it
+# rather than trying to move a shallow or forked checkout onto the pinned tag.
+fix_freertos_pin() {
+    local dest; dest="$(freertos_install_dir)"
+    if propose "install FreeRTOS $FREERTOS_PINNED beside the current checkout and point FREERTOS_KERNEL_PATH at it" \
+        "rm -rf '$dest'" \
+        "mkdir -p '$(dirname "$dest")' && git clone --depth 1 --branch $FREERTOS_PINNED https://github.com/FreeRTOS/FreeRTOS-Kernel.git '$dest'" \
+        "git -C '$dest' submodule update --init --depth 1 portable/ThirdParty/Community-Supported-Ports"; then
         env_write FREERTOS_KERNEL_PATH "$dest"; rc_source_env
         echo "   active for picolab now, and in new shells"
     fi
@@ -1643,6 +2127,49 @@ fix_freertos_port() {
 # with the setup section that fixes it. Ends with a real compile of the smallest
 # target, so a clean run proves configure→compile→link actually works.
 # `doctor --fix` then offers the fixes it knows, one at a time, asking before each.
+# doctor: facts about the C toolchain, for information only. Nothing here can FAIL: the
+# labs carry their own fallback (common/pri_compat.h) for a missing <inttypes.h> macro.
+# The lines exist so that a build failure on an unusual machine can be reported with
+# versions and paths instead of guesses.
+doctor_c_library_details() {
+    local cc="${PICOLAB_CC:-arm-none-eabi-gcc}" v="" paths="" pkgs="" line=""
+
+    mark note "toolchain" "$("$cc" --version 2>/dev/null | head -1)"
+
+    v="$(echo | "$cc" -E -dM -include newlib.h - 2>/dev/null | awk '$2 == "_NEWLIB_VERSION" { gsub(/"/, "", $3); print $3 }' || true)"
+    mark note "C library" "newlib ${v:-(version not reported)}"
+
+    v="$("$cc" -dM -E -x c /dev/null 2>/dev/null | awk '$2 == "__STDC_VERSION__" { print $3 }' || true)"
+    mark note "C standard" "default __STDC_VERSION__ ${v:-?} (the labs build with gnu11)"
+
+    # Which stdint.h files the compiler reads. If newlib's sys/_stdint.h is absent, GCC's own
+    # <stdint.h> was used and newlib's <inttypes.h> will not define the PRI macros.
+    paths="$(echo | "$cc" -E -include inttypes.h - 2>/dev/null | awk -F'"' '/^# 1 .*stdint\.h"/ { print $2 }' | tr '\n' ' ' || true)"
+    case "$paths" in
+        *sys/_stdint.h*) mark note "stdint.h" "newlib's stdint.h is used: $paths" ;;
+        *)               mark note "stdint.h" "GCC's own stdint.h is used, newlib's is not read: ${paths:-?}" ;;
+    esac
+
+    if echo | "$cc" -E -dM -include inttypes.h - 2>/dev/null | grep -q ' PRIu64 '; then
+        mark note "PRIu64" "defined by <inttypes.h>"
+    else
+        mark note "PRIu64" "not defined by <inttypes.h> on this toolchain; the labs use common/pri_compat.h"
+    fi
+
+    if command -v dpkg-query >/dev/null 2>&1; then
+        pkgs="$(dpkg-query -W -f='${Package} ${Version}\n' gcc-arm-none-eabi libnewlib-arm-none-eabi 2>/dev/null | tr '\n' ';' || true)"
+    elif command -v pacman >/dev/null 2>&1; then
+        pkgs="$(pacman -Q arm-none-eabi-gcc arm-none-eabi-newlib 2>/dev/null | tr '\n' ';' || true)"
+    fi
+    [ -n "$pkgs" ] && mark note "packages" "$pkgs"
+
+    if [ -r /etc/os-release ]; then
+        line="$(. /etc/os-release; echo "${PRETTY_NAME:-unknown}")"
+        mark note "system" "$line, kernel $(uname -r)"
+    fi
+    return 0
+}
+
 doctor() {
     local mode="${1:-}" ok=0 bad=0 warn=0 note=0
     FIXES=(); DR_MISSING_PKGS=(); DR_BOARD=""; DR_OCD_OK=0; DR_FR_OK=0
@@ -1666,6 +2193,7 @@ doctor() {
     if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
         mark ok  "cross gcc" "arm-none-eabi-gcc $(arm-none-eabi-gcc -dumpversion 2>/dev/null)"
     else mark FAIL "cross gcc" "missing — install the ARM cross toolchain (setup §1)"; DR_MISSING_PKGS+=(gcc); fi
+    if command -v "${PICOLAB_CC:-arm-none-eabi-gcc}" >/dev/null 2>&1; then doctor_c_library_details; fi
 
     if command -v cmake >/dev/null 2>&1; then mark ok "cmake" "$(cmake --version | head -1 | awk '{print $3}')"
     else mark FAIL "cmake" "missing (setup §1)"; DR_MISSING_PKGS+=(cmake); fi
@@ -1813,11 +2341,25 @@ doctor() {
     else
         mark note "logic analyzer" "la tools not installed — only needed with a PicoGremlin (its logic analyzer)"
     fi
+    if [ -n "$la" ] && probe_has_la; then
+        local caps; caps="$("$la" info 2>/dev/null | tr '\n' ' ' || true)"
+        case "$caps" in
+            *ANALOG:*) mark ok "analog input" "ADC on GP26/27/28 + on-chip temp — la acap / la astream / la acheck" ;;
+            *PICOGREMLIN:*) mark note "analog input" "this firmware has no ADC capture — flash a picogremlin build with analog support" ;;
+            *) mark note "analog input" "probe did not answer la info — is OpenOCD holding it?" ;;
+        esac
+    fi
 
     local frk=""
     if frk="$(freertos_kernel_dir)"; then
         if freertos_port_import >/dev/null; then
-            DR_FR_OK=1; mark ok "FreeRTOS kernel" "$frk (RP2350_ARM_NTZ port found)"
+            local fver; fver="$(freertos_kernel_version || true)"
+            if [ "$fver" = "$FREERTOS_PINNED" ]; then
+                DR_FR_OK=1; mark ok "FreeRTOS kernel" "$frk ($fver, RP2350_ARM_NTZ port found)"
+            else
+                mark FAIL "FreeRTOS kernel" "$frk reports ${fver:-an unreadable version}; this course requires $FREERTOS_PINNED. A build from it prints kernel=${fver:-?} instead of kernel=$FREERTOS_PINNED and is not comparable with the released images (setup §7). Set FREERTOS_KERNEL_VERSION only if the lab really pins another revision."
+                DR_FR_KERNEL="$frk"; DR_FR_OK=0; FIXES+=(freertos_pin)
+            fi
         else
             mark FAIL "FreeRTOS kernel" "$frk has no RP2350 port — it is a nested submodule: git -C \"$frk\" submodule update --init portable/ThirdParty/Community-Supported-Ports (setup §7)"
             DR_FR_KERNEL="$frk"; FIXES+=(freertos_port)
@@ -1916,45 +2458,49 @@ doctor() {
 doctor_hardware() {
     echo
     echo "${C_BOLD}== board: PicoGremlin / debug probe and the Pico ==${C_OFF}"
-    local d="" dev=""
-    for d in /sys/bus/usb/devices/*; do
-        [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
-        case "$(cat "$d/idProduct" 2>/dev/null)" in 000c|0009) ;; *) continue ;; esac
-        # PID 0009 is also a plain Pico's console — only count it if it's a probe.
-        grep -qiE 'cmsis|debug.probe' "$d/product" 2>/dev/null || [ "$(cat "$d/idProduct")" = 000c ] || continue
-        dev="$d"; break
-    done
-    if [ -z "$dev" ]; then
+    local line="" i=0
+    local -a running=() bootsel=() targets=()
+    while IFS= read -r line; do
+        case "$line" in
+            probe$'\t'*)         running+=("$line") ;;
+            probe-bootsel$'\t'*) bootsel+=("$line") ;;
+            target$'\t'*|bootsel$'\t'*) targets+=("$line") ;;
+        esac
+    done < <(rp_usb_devices)
+    remember_running_probes
+
+    # Never let a multi-device bench be silent about which one the checks use.
+    local np=$(( ${#running[@]} + ${#bootsel[@]} )) nt=${#targets[@]}
+    if [ "$np" -gt 1 ] || [ "$nt" -gt 1 ]; then
+        mark note "devices" "$np probe(s), $nt target board(s) on USB — choose with --probe/--board <id> (list: $ME devices)"
+    fi
+
+    if [ "$np" -eq 0 ]; then
         # No probe. A plain Pico is still fully usable via the probe-free path; detect it
         # (BOOTSEL or running USB stdio) and say which commands apply.
-        local pdev="" ppid="" pprod=""
-        for d in /sys/bus/usb/devices/*; do
-            [ "$(cat "$d/idVendor" 2>/dev/null)" = 2e8a ] || continue
-            case "$(cat "$d/idProduct" 2>/dev/null)" in
-                0003|000f) pdev="$d" ;;   # RP2040 / RP2350 BOOTSEL
-                0009|000a) grep -qiE 'cmsis|debug.probe' "$d/product" 2>/dev/null || pdev="$d" ;;  # RP2350 / RP2040 CDC
-            esac
-            [ -n "$pdev" ] && { ppid="$(cat "$d/idProduct")"; pprod="$(cat "$d/product" 2>/dev/null)"; break; }
-        done
+        local tkind="" tser="" tbus="" tdev="" tpid="" tprod="" ttty="" tname=""
+        if [ "${#targets[@]}" -gt 0 ]; then
+            IFS=$'\t' read -r tkind tser tbus tdev tpid tprod ttty tname <<<"${targets[0]}"
+        fi
         local chip=""
-        case "$ppid" in
-            0003|000a) chip="RP2040 (Pico 1 / Pico W)" ;;
-            000f|0009) chip="RP2350 (Pico 2 / 2 W)" ;;
+        case "$tpid" in
+            0003|0004|000a) chip="RP2040 (Pico 1 / Pico W)" ;;
+            000f|0005|0009) chip="RP2350 (Pico 2 / 2 W)" ;;
         esac
-        case "$ppid" in
-            0003|000f) DR_BOARD=pico-bootsel
-                       mark ok "Pico (BOOTSEL)" "$chip in bootloader mode (2e8a:$ppid)"
-                       mark note "debug probe" "not connected — SWD needs it; probe-free works now: '$ME flash --direct <lab>'" ;;
-            0009|000a) DR_BOARD=pico-usb
-                       mark ok "Pico (USB)" "$chip running USB stdio ($pprod)"
-                       mark note "debug probe" "not connected — SWD needs it; probe-free works now: '$ME flash --direct <lab>', '$ME monitor usb'" ;;
-            *)         DR_BOARD=none
-                       mark warn "debug probe" "NOT CONNECTED — SWD flash/debug needs the PicoGremlin/Debug Probe"
-                       mark note "Pico" "no RP-series device on USB — connect the Pico's own USB (for --direct) or the probe (for SWD)" ;;
+        case "$tkind" in
+            bootsel) DR_BOARD=pico-bootsel
+                     mark ok "Pico (BOOTSEL)" "$chip in bootloader mode (2e8a:$tpid)"
+                     mark note "debug probe" "not connected — SWD needs it; probe-free works now: '$ME flash --direct <lab>'" ;;
+            target)  DR_BOARD=pico-usb
+                     mark ok "Pico (USB)" "$chip running USB stdio (${tprod:-?})"
+                     mark note "debug probe" "not connected — SWD needs it; probe-free works now: '$ME flash --direct <lab>', '$ME monitor usb'" ;;
+            *)       DR_BOARD=none
+                     mark warn "debug probe" "NOT CONNECTED — SWD flash/debug needs the PicoGremlin/Debug Probe"
+                     mark note "Pico" "no RP-series device on USB — connect the Pico's own USB (for --direct) or the probe (for SWD)" ;;
         esac
         # picotool opens the raw USB device; without a udev rule only root may.
-        if [ -n "$pdev" ]; then
-            local node; node="$(printf '/dev/bus/usb/%03d/%03d' "$(cat "$pdev/busnum")" "$(cat "$pdev/devnum")")"
+        if [ -n "$tpid" ]; then
+            local node; node="$(printf '/dev/bus/usb/%03d/%03d' "${tbus:-0}" "${tdev:-0}")"
             if [ -r "$node" ] && [ -w "$node" ]; then
                 mark ok "Pico permission" "$node is accessible to $(id -un) — picotool can flash"
             else
@@ -1962,17 +2508,49 @@ doctor_hardware() {
                 FIXES+=(udev)
             fi
         fi
-        if find_acm_by_pid 0009 pico >/dev/null; then
-            mark note "Pico console" "$(find_acm_by_pid 0009 pico) — console over the Pico's own USB"
+        if [ -n "$ttty" ]; then
+            mark note "Pico console" "$ttty — console over the Pico's own USB"
         fi
         return 0
     fi
+
+    # Choose which probe to check. An explicit/saved --probe must match; with several
+    # running probes, check the first and say so (doctor must not sit on a prompt).
+    local probe_line=""
+    if [ -n "${PROBE_SEL:-}" ]; then
+        if ! resolve_probe 2>/dev/null; then
+            mark FAIL "debug probe" "no running probe matches '$PROBE_SEL' (disconnected, or in BOOTSEL?) — see '$ME devices'"
+            mark note "target (SWD)" "skipped — no usable probe"
+            return 0
+        fi
+        probe_line="$RP_PROBE"
+    elif [ "${#running[@]}" -eq 0 ]; then
+        local bser=""; IFS=$'\t' read -r _ bser _ <<<"${bootsel[0]}"
+        mark FAIL "debug probe" "the probe (${bser:-?}) is in BOOTSEL mode — finish its firmware update and replug it"
+        mark note "target (SWD)" "skipped — the probe is not running CMSIS-DAP firmware"
+        if [ "${#targets[@]}" -gt 0 ]; then
+            mark note "target board" "$(fmt_device "${targets[0]}") — usable probe-free: $ME flash --direct"
+        fi
+        return 0
+    elif [ "${#running[@]}" -eq 1 ]; then
+        probe_line="${running[0]}"
+        IFS=$'\t' read -r _ PROBE_SERIAL _ _ _ PROBE_MODEL PROBE_TTY _ <<<"$probe_line"
+        remember_probe_serial "$PROBE_SERIAL"
+    else
+        probe_line="${running[0]}"
+        IFS=$'\t' read -r _ PROBE_SERIAL _ _ _ PROBE_MODEL PROBE_TTY _ <<<"$probe_line"
+        mark warn "debug probe" "several probes connected — checking $(fmt_device "$probe_line"); choose with --probe <id>"
+        remember_probe_serial "$PROBE_SERIAL"
+    fi
+
+    local pbus="" pdev="" ppid="" pprod="" pname=""
+    IFS=$'\t' read -r _ PROBE_SERIAL pbus pdev ppid pprod PROBE_TTY pname <<<"$probe_line"
     DR_BOARD=probe
-    local prod; prod="$(cat "$dev/product" 2>/dev/null || echo "?")"
-    mark ok "debug probe" "$prod (2e8a:$(cat "$dev/idProduct"), USB $(basename "$dev"))"
+    mark ok "debug probe" "${pprod:-?} (2e8a:$ppid, USB ${pname:-?}, serial ${PROBE_SERIAL:-?})"
+    set_ocd_selection "$PROBE_SERIAL"
 
     # OpenOCD opens the raw USB device; without a udev rule only root may.
-    local node; node="$(printf '/dev/bus/usb/%03d/%03d' "$(cat "$dev/busnum")" "$(cat "$dev/devnum")")"
+    local node; node="$(printf '/dev/bus/usb/%03d/%03d' "$pbus" "$pdev")"
     local perm_bad=0
     if [ -r "$node" ] && [ -w "$node" ]; then
         mark ok "probe permission" "$node is accessible to $(id -un)"
@@ -1981,8 +2559,9 @@ doctor_hardware() {
         FIXES+=(udev); perm_bad=1
     fi
 
-    local tty
-    if tty="$(find_acm_by_pid 000c || find_acm_by_pid 0009 probe)"; then
+    local tty="$PROBE_TTY"
+    [ -n "$tty" ] || tty="$(find_acm_by_pid 000c || find_acm_by_pid 0009 probe || true)"
+    if [ -n "$tty" ]; then
         if [ -r "$tty" ] && [ -w "$tty" ]; then mark ok "serial bridge" "$tty (what '$ME monitor' opens)"
         else mark FAIL "serial bridge" "$tty exists but you can't open it — add yourself to its group ($(stat -c %G "$tty")) and log in again"; fi
     else
@@ -2006,13 +2585,13 @@ doctor_hardware() {
     local ocd; ocd="$(openocd_bin 2>/dev/null)" || { mark note "target (SWD)" "skipped (no openocd)"; return 0; }
     local s=(); mapfile -t s < <(ocd_scripts_arg)
     local init=(-c init); [ "$CMSIS_DAP_QUIRK" = 1 ] && init=("${OCD_QUIRK[@]}")
-    local log; log="$(timeout 15 "$ocd" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET"         -c "adapter speed $ADAPTER_SPEED" "${init[@]}" -c shutdown 2>&1 || true)"
+    local log; log="$(timeout 15 "$ocd" "${s[@]}" -f "$OCD_IFACE" "${OCD_SEL[@]}" -f "$OCD_TARGET" -c "adapter speed $ADAPTER_SPEED" "${init[@]}" -c shutdown 2>&1 || true)"
     if echo "$log" | grep -q "Examination succeed"; then
-        mark ok "target (SWD)" "RP2350 answers over SWD at $ADAPTER_SPEED kHz"
+        mark ok "target (SWD)" "RP2350 answers over SWD at $ADAPTER_SPEED kHz (probe ${PROBE_SERIAL:-?})"
     elif echo "$log" | grep -qiE "permission|LIBUSB_ERROR_ACCESS"; then
         mark FAIL "target (SWD)" "OpenOCD may not open the probe (USB permission) — see 'probe permission'"
     elif echo "$log" | grep -qiE "unable to find a matching CMSIS-DAP|No such device"; then
-        mark FAIL "target (SWD)" "OpenOCD can't find the probe it just saw on USB — replug it (loose cable, or it reset)"
+        mark FAIL "target (SWD)" "OpenOCD can't find the selected probe (${PROBE_SERIAL:-?}) — replug it (loose cable, or it reset)"
     else
         mark FAIL "target (SWD)" "probe OK but the RP2350 does not answer — is the Pico powered and seated on the PicoGremlin? Try ADAPTER_SPEED=1000"
         echo "$log" | grep -m3 '^Error' | sed "s/^/           ${C_DIM}/; s/\$/${C_OFF}/"
@@ -2256,6 +2835,20 @@ install_cli() {
     rc_path_add "$dir"
     rc_source_env   # new shells pick up PICO_SDK_PATH etc. from picolab's env file
     [ -n "${PICO_SDK_PATH:-}" ] || echo ">> no SDK set yet — '$ME install --tools' finds or clones one and records it in $PICOLAB_ENV"
+    if [ "$INSTALL_BRIDGE" = 1 ]; then
+        echo
+        echo ">> --bridge: building picosim-bridge (the browser ↔ OpenOCD relay)…"
+        local src="${PICOSIM_SRC:-$HOME/Work/src/pico-sim}"
+        if [ -f "$src/native-core/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+            ( cd "$src/native-core" && cargo build --release -p bridge ) \
+                && show_abs install -Dm755 "$src/native-core/target/release/picosim-bridge" "$dir/picosim-bridge" \
+                && install -Dm755 "$src/native-core/target/release/picosim-bridge" "$dir/picosim-bridge" \
+                && echo ">> installed $dir/picosim-bridge"
+        else
+            echo "!! no pico-sim checkout found (looked in $src)."
+            echo "   Clone github.com/OE-KVK-H2IoT/pico-sim and set PICOSIM_SRC=/path/to/pico-sim, then rerun."
+        fi
+    fi
     echo ">> then check the whole toolchain:  picolab doctor"
     if [ "$INSTALL_TOOLS" = 1 ]; then
         echo
@@ -2277,7 +2870,7 @@ uninstall_cli() {
 }
 
 cmd="${1:-}"; shift || true
-NOBUILD=0; VERBOSE=0; ELF=""; DEBUG_UI=""; PROBE_FREE=0; INSTALL_TOOLS=0; YES=0; ALL=0
+NOBUILD=0; VERBOSE=0; ELF=""; DEBUG_UI=""; PROBE_FREE=0; INSTALL_TOOLS=0; INSTALL_BRIDGE=0; YES=0; ALL=0
 FORCE=0    # `picolab ocd --force`: replace an OpenOCD server that is already running
 NOBREAK=0  # `picolab debug --no-break`: load and halt at the entry point, don't break at main
 
@@ -2386,18 +2979,23 @@ explain_cmd() {
     elf="$lab/build/$t.elf"
     ocd="$(openocd_bin 2>/dev/null || echo openocd)"; gdb="$(gdb_bin 2>/dev/null || echo arm-none-eabi-gdb)"
     mapfile -t s < <(ocd_scripts_arg)
+    resolve_probe >/dev/null 2>&1 && set_ocd_selection "$PROBE_SERIAL"
     echo "${C_BOLD}How picolab turns $( [ "$t" = "<name>" ] && echo "a project" || echo "$t" ) into a running, debuggable program${C_OFF}"
     echo "   main.c ──configure──▶ build/ ──build──▶ $t.elf ──flash (SWD)──▶ RP2350 ──▶ monitor / debug"
+    [ -n "${PROBE_SERIAL:-}" ] && echo "   ${C_DIM}probe: ${PROBE_MODEL:-?}  serial ${PROBE_SERIAL}${C_OFF}"
     [ "$lab" = "<project>" ] && echo "   ${C_DIM}(run it inside a project folder, or add a lab name, to see your real paths)${C_OFF}"
     local STEP=0   # explaining, not running: show() must not pause
     one() { echo; why_text "$1"; shift; show "$@"; }
     case "$topic" in all|configure)    one configure cmake -S "$lab" -B "$lab/build" "${GEN_ARGS[@]}" ${PICO_BOARD:+-DPICO_BOARD=$PICO_BOARD} ;; esac
     case "$topic" in all|build)        one build cmake --build "$lab/build" --target "$t" -j"$(nproc)" ;; esac
-    case "$topic" in all|flash)        one flash "$ocd" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW -c "\"program $elf verify reset exit\"" ;; esac
-    case "$topic" in all|ocd)          one ocd "$ocd" "${s[@]}" -f "$OCD_IFACE" -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW ;; esac
+    case "$topic" in all|flash)        one flash "$ocd" "${s[@]}" -f "$OCD_IFACE" $OCD_SEL_SHOW -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW -c "\"program $elf verify reset exit\"" ;; esac
+    case "$topic" in all|ocd)          one ocd "$ocd" "${s[@]}" -f "$OCD_IFACE" $OCD_SEL_SHOW -f "$OCD_TARGET" -c "\"adapter speed $ADAPTER_SPEED\"" $OCD_QUIRK_SHOW ;; esac
     case "$topic" in all|flash-server) one flash-server "$gdb" -q -batch "$elf" -x "$lab/build/flash.gdb" ;; esac
     case "$topic" in all|debug)        one debug "$gdb" -q "$elf" -x "$lab/build/debug.gdb" ;; esac
-    local dev; dev="$(find_acm_by_pid 000c || find_acm_by_pid 0009 probe || echo "/dev/ttyACM<n>")"
+    local dev=""
+    if [ -n "${BOARD_SEL:-}" ] && resolve_usb_target 2>/dev/null; then dev="$TARGET_TTY"
+    elif [ -n "${PROBE_TTY:-}" ]; then dev="$PROBE_TTY"
+    else dev="$(find_acm_by_pid 000c || find_acm_by_pid 0009 probe || echo "/dev/ttyACM<n>")"; fi
     case "$topic" in all|monitor)      one monitor "$HERE/serial-term.sh" "$dev" 115200 ;; esac
     echo
     echo "Run it yourself: copy any \$ line above. Or let picolab run it and stop at every step:"
@@ -2432,7 +3030,11 @@ ${C_BOLD}Every day${C_OFF}  (inside a project folder, or name a course lab: pico
   picolab la info               probe identity + capability lines
   picolab la cap -c 14,15 -t 14 one-shot capture (GP16/GP17 = channels 14/15) -> CSV/VCD; --plot for a graph
   picolab la stream -c 0-7      continuous stream for --seconds (rate, edges, CSV/VCD)
-  picolab la gui                Qt oscilloscope GUI (trigger, measurements, export)
+  picolab la acap -a 0,1        analog one-shot: A0/A1 = GP26/GP27 (A2 = GP28, temp) -> CSV/VCD
+  picolab la astream -a 0       continuous analog recording (8 or 12-bit, up to 500 kS/s)
+  picolab la acheck -a A0 --mean '1.65V±5%'
+                                PASS/FAIL a lab measurement (exit 1 on FAIL)
+  picolab la gui                Qt oscilloscope GUI (trigger, measurements, export, analog tab)
 
   ${C_BOLD}Debug views${C_OFF}  (plain GDB is the default; these show more without typing more)
   picolab debug --tui           GDB's own split screen: your source follows each step
@@ -2453,6 +3055,16 @@ ${C_BOLD}Every day${C_OFF}  (inside a project folder, or name a course lab: pico
   picolab monitor    show the program's printf output (probe UART bridge by default;
                      use 'picolab monitor usb' for USB-CDC-only firmware)
   picolab <lab>      flash that course lab, then monitor (e.g. picolab l0_blink)
+
+  ${C_BOLD}Several Picos / probes on one bench${C_OFF}
+  picolab devices                  list every probe and target, with its serial and port
+  picolab flash --probe 2F34       pin the debug probe (serial, part of it, or [n])
+  picolab flash --direct --board 1 pin the target board (probe-free flashing)
+  picolab monitor --probe 2F34     read that probe's UART bridge (also: la)
+  picolab use probe 2F34           save the choice for new commands
+  picolab use board 1              ...and the target;  'picolab use --clear' resets both
+  ${C_DIM}Ids are USB serials (the chip ID, the same in BOOTSEL). A target is never a probe:
+  picolab refuses to write a probe's flash, even one sitting in BOOTSEL.${C_OFF}
 
 ${C_BOLD}Two terminals${C_OFF}  (recommended: see what OpenOCD does while you work)
   terminal 1:  picolab ocd       OpenOCD stays connected to the chip; its log shows every
@@ -2492,9 +3104,24 @@ ${C_BOLD}picolab settings${C_OFF} — environment variables (make one permanent:
   PICO_SDK_PATH         REQUIRED to build: your Pico SDK checkout.
                           export PICO_SDK_PATH=\$HOME/pico-sdk      (picolab doctor --fix can clone it)
   FREERTOS_KERNEL_PATH  For the RTOS labs (AoES L5, EOS): a FreeRTOS-Kernel checkout, unless the
-                        course repo has lib/FreeRTOS-Kernel as a submodule.
+                        course repo has lib/FreeRTOS-Kernel as a submodule. The course pins
+                        V11.3.1; picolab doctor reads include/task.h and fails on any other
+                        revision, because the firmware prints it and the images are compared
+                        against it.
+  FREERTOS_KERNEL_VERSION
+                        The revision picolab installs and requires (default: 11.3.1; a
+                        leading V is optional). Set it only when a lab genuinely pins a
+                        different kernel. doctor --fix installs into
+                        ~/.pico-sdk/freertos/FreeRTOS-Kernel-<version>, so two revisions
+                        can coexist, and the firmware prints whichever was used.
   PICO_BOARD            Board type (default: pico2_w).
   SERIAL                Serial device for monitor (default: auto-detect the probe's UART bridge).
+  PICOLAB_PROBE         Which debug probe to use when several are connected: its USB serial,
+                        part of it (4+ characters), or the [n] from 'picolab devices'.
+                        Also: --probe <id>;  save it: picolab use probe <id>.
+  PICOLAB_BOARD         Which target board to use for probe-free flashing (flash --direct /
+                        monitor usb): same forms. Also: --board <id>;  save: picolab use board <id>.
+                        A remembered probe is never a target, even in BOOTSEL.
   ADAPTER_SPEED         SWD clock in kHz (default: 2000). Lower it (1000) if flashing fails with
                         "CMSIS-DAP command mismatch"; raise it if your probe is happy.
   CMSIS_DAP_QUIRK       1 (default) = one USB request to the probe at a time: slower, but the
@@ -2525,34 +3152,47 @@ explain() { [ "$STEP" = 1 ] && return 0; printf '%s   what happens: %s%s\n' "$C_
 # Split remaining args into KEY=VAL build overrides (forwarded as -D...) and
 # positional args, e.g.  picolab flash l4_optimize START_MODE=1 ENABLE_DBUF=0
 defs=(); pos=(); known="$(known_knobs)"
-for a in "$@"; do
+while [ "$#" -gt 0 ]; do
+    a="$1"
     case "$a" in
-        --no-build)   NOBUILD=1 ;;
-        --no-break)   NOBREAK=1 ;;
-        --direct|--uf2|--picotool) PROBE_FREE=1 ;;
-        --tools)      INSTALL_TOOLS=1 ;;
-        --yes|-y)     YES=1 ;;
-        --all)        ALL=1 ;;
-        --force)      FORCE=1 ;;
-        --tui)        DEBUG_UI=tui ;;
-        --debug-build) export PICOLAB_BUILD_TYPE=Debug ;;
-        --dashboard)  DEBUG_UI=dashboard ;;
-        -v|--verbose) VERBOSE=1 ;;
-        --step) if [ "$cmd" = init ] || [ "$cmd" = new ]; then pos+=("$a"); else STEP=1; fi ;;
+        --probe)  [ "$#" -ge 2 ] || { echo "!! --probe needs an id (list them: $ME devices)" >&2; exit 2; }
+                  PROBE_SEL="$2"; shift 2 ;;
+        --board)  [ "$#" -ge 2 ] || { echo "!! --board needs an id (list them: $ME devices)" >&2; exit 2; }
+                  BOARD_SEL="$2"; shift 2 ;;
+        --probe=*) PROBE_SEL="${a#*=}"; shift ;;
+        --board=*) BOARD_SEL="${a#*=}"; shift ;;
+        --no-build)   NOBUILD=1; shift ;;
+        --no-break)   NOBREAK=1; shift ;;
+        --direct|--uf2|--picotool) PROBE_FREE=1; shift ;;
+        --tools)      INSTALL_TOOLS=1; shift ;;
+        --bridge)     INSTALL_BRIDGE=1; shift ;;
+        --yes|-y)     YES=1; shift ;;
+        --all)        ALL=1; shift ;;
+        --force)      FORCE=1; shift ;;
+        --tui)        DEBUG_UI=tui; shift ;;
+        --debug-build) export PICOLAB_BUILD_TYPE=Debug; shift ;;
+        --dashboard)  DEBUG_UI=dashboard; shift ;;
+        -v|--verbose) VERBOSE=1; shift ;;
+        --step) if [ "$cmd" = init ] || [ "$cmd" = new ]; then pos+=("$a"); else STEP=1; fi; shift ;;
         *=*)
             key="${a%%=*}"
             if ! printf '%s\n' "$known" | grep -qx "$key"; then
                 echo "!! unknown build knob '$key' — likely a typo, so it will do NOTHING." >&2
                 echo "   Recognised knobs: $(printf '%s ' $known)" >&2
             fi
-            defs+=("-D$a")
+            defs+=("-D$a"); shift
             ;;
-        *)   pos+=("$a") ;;
+        *)   pos+=("$a"); shift ;;
     esac
 done
 
+# Test hook: load the functions without running a command (tests/devices.sh).
+if [ "${PICOLAB_SOURCE_ONLY:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
+
 case "$cmd" in
     list)         list_targets ;;
+    devices|dev)  devices_cmd ;;
+    use)          use_cmd "${pos[@]}" ;;
     doctor|check) doctor "${pos[0]:-}" ;;
     build)        build_target "${pos[0]:-}" ;;   # every lab at once is `build-all`, on purpose not the default
     build-all)    build_all ;;
