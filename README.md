@@ -103,7 +103,13 @@ picolab la stream -c 0-7       # continuous stream for --seconds (rate, edges)
 picolab la acap -a 0,1         # analog capture: A0/A1 = GP26/GP27 (+temp) -> CSV/VCD
 picolab la acheck -a A0 --mean '1.65V±5%'   # PASS/FAIL a lab measurement (exit 1 on FAIL)
 picolab la gui                 # Qt oscilloscope GUI (analog tab incl.)
+picolab update la              # update the host-side LA CLI + GUI (not probe firmware)
+picolab update all             # update LA, picotool and OpenOCD; asks before each
 ```
+
+`picolab update all` intentionally does not change the course-pinned Pico SDK, the FreeRTOS
+kernel, or probe firmware. Use `picolab upgrade [version]` only when you intend to move the
+SDK pin; use the PicoGremlin project's own updater for probe firmware.
 
 `picolab doctor --fix` installs the CLI + GUI when a PicoGremlin is attached, and
 `install --tools --all --yes` provisions them probe or not (point `PICOGREMLIN_LA_SRC` at a

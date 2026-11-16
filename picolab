@@ -2065,6 +2065,61 @@ fix_la() {
     echo "   then:  $ME la info   ·   $ME la gui"
 }
 
+# Refresh the separately released PicoGremlin host tools. This deliberately fetches the
+# published installer (and its current main branch) rather than invoking a possibly stale
+# sibling checkout. The installer upgrades the shared venv/pipx install in place.
+update_la() {
+    propose "update the PicoGremlin LA host tools (la CLI + Qt GUI; does not flash probe firmware)" \
+        "curl -fsSL https://raw.githubusercontent.com/gsebik/picogremlin-la/main/install.sh | bash"
+}
+
+# Update a selected host-side component. `all` means picolab-managed host tools only;
+# the course-pinned Pico SDK, FreeRTOS kernel, and probe firmware are deliberately excluded.
+update_cmd() {
+    local feature="${1:-}"
+    case "$feature" in
+        la|logic-analyzer|picogremlin-la)
+            update_la || return 1
+            ;;
+        picotool)
+            fix_picotool_build || return 1
+            ;;
+        openocd)
+            fix_openocd || return 1
+            ;;
+        all|host-tools)
+            update_la || return 1
+            fix_picotool_build || return 1
+            fix_openocd || return 1
+            ;;
+        sdk|freertos|probe|firmware)
+            echo "!! '$feature' is not part of 'picolab update all'." >&2
+            echo "   SDK: 'picolab upgrade [version]' (changes the course SDK pin)." >&2
+            echo "   Probe firmware: use the PicoGremlin project's own updater; picolab never flashes it." >&2
+            return 2
+            ;;
+        ""|--help|-h)
+            cat <<EOF
+usage: $ME update <feature>
+
+  la          update PicoGremlin LA host CLI + GUI
+  picotool    refresh picotool for the currently selected Pico SDK
+  openocd     rebuild/update the Raspberry Pi OpenOCD fork
+  all         update those three host tools (asks before each change)
+
+The course-pinned Pico SDK, FreeRTOS kernel, and probe firmware are not changed by
+'update all'. Use '$ME upgrade [version]' to opt into a different SDK version.
+EOF
+            [ -n "$feature" ] && return 0
+            return 2
+            ;;
+        *)
+            echo "!! unknown update feature '$feature'. Choose: la, picotool, openocd, all." >&2
+            return 2
+            ;;
+    esac
+}
+
 # Build the Raspberry Pi OpenOCD fork — it is the one that carries target/rp2350.cfg —
 # into ~/.pico-sdk/openocd/pi-fork, where openocd_bin()/ocd_scripts_arg() already look.
 # Needs autotools + libusb dev headers; installed first if missing.
@@ -3078,6 +3133,8 @@ ${C_BOLD}More${C_OFF}
   picolab load x.elf    flash a prebuilt image, then monitor
   picolab doctor --fix  offer each known fix, and ask before running it (builds/links picotool
                         and OpenOCD too)
+  picolab update la     refresh the PicoGremlin LA CLI + GUI on this computer
+  picolab update all    update LA + picotool + OpenOCD (asks before each; no SDK/firmware)
   picolab upgrade [ver] opt in to a newer Pico SDK than the course pin (default: latest);
                         --tools also refreshes picotool/OpenOCD. The pin stays the default.
   picolab doctor --fix --yes    run every fix without asking (fresh machine / CI)
@@ -3204,6 +3261,7 @@ case "$cmd" in
     ocd|server)   ocd_server ;;
     init|new)     init_project "${pos[@]}" ;;
     install)      install_cli "${pos[0]:-}" ;;
+    update)       update_cmd "${pos[0]:-}" ;;
     upgrade)      upgrade_cmd "${pos[0]:-}" ;;
     uninstall)    uninstall_cli "${pos[0]:-}" ;;
     explain)      explain_cmd "${pos[@]}" ;;
